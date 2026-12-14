@@ -614,7 +614,7 @@
   #define HDR_NAME_MAX_W 156
   // clock: digits at size 2 (y 4..20), AM/PM at size 1
   #define HDR_TIME_RIGHT (LCD_WIDTH - 4)
-  #define HDR_TIME_Y 4
+  #define HDR_TIME_Y 6   // same top as the name (HDR_NAME_Y): was 4, one-two pixels above it
   #define HDR_TIME_SIZE 2
   #define HDR_TIME_MERIDIEM_GAP 2
   #define HDR_LVL_BAR_W 100
@@ -896,7 +896,7 @@
   #define MED_W 132
   #define MED_Y0 48
   #define MED_STEP 44
-  #define MED_H 32
+  #define MED_H 36   // two text lines of size 2 (16 px each) fit; was 32
   //#endregion
   #define MED_MARK_CX 13
   #define MED_MARK_R 8

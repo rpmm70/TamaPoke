@@ -1,7 +1,7 @@
 #include "touch_hal.h"
 #include "boards/board_select.h"
 
-#if BOARD_CYD_RECT
+#if BOARD_CYD_RECT && !BOARD_NICEMCU
 
 // Resistive XPT2046 read by bit-banging (TOUCH_* pins), NOT by hardware SPI.
 // Reason: the CYD spreads three devices across two SPI buses (display on
@@ -58,22 +58,6 @@ static uint16_t xptRead(uint8_t cmd) {
   return v;
 }
 
-void touchHalBegin() {
-  pinMode(TOUCH_CS, OUTPUT);
-  digitalWrite(TOUCH_CS, HIGH);
-  pinMode(TOUCH_CLK, OUTPUT);
-  digitalWrite(TOUCH_CLK, LOW);
-  pinMode(TOUCH_MOSI, OUTPUT);
-  pinMode(TOUCH_MISO, INPUT);
-  pinMode(TOUCH_IRQ, INPUT);  // GPIO36 is input-only, no internal pull-up
-}
-
-bool touchHalHasEvent() {
-  // The XPT2046 IRQ is low while pressed: cheap filter before spending a
-  // full read.
-  return digitalRead(TOUCH_IRQ) == LOW;
-}
-
 static int median3(int a, int b, int c) {
   if (a > b) { int t = a; a = b; b = t; }
   if (b > c) { int t = b; b = c; c = t; }
@@ -81,9 +65,10 @@ static int median3(int a, int b, int c) {
   return b;
 }
 
-bool touchHalGetPoint(int16_t *x, int16_t *y) {
+// one pressure-qualified reading: false when nothing is touching the panel
+static bool touchReadRaw(uint16_t &outX, uint16_t &outY) {
+  // The XPT2046 IRQ is low while pressed: cheap filter before spending a full read.
   if (digitalRead(TOUCH_IRQ) != LOW) return false;
-
   digitalWrite(TOUCH_CS, LOW);
   int rx[3], ry[3];
   for (int i = 0; i < 3; i++) {
@@ -92,23 +77,38 @@ bool touchHalGetPoint(int16_t *x, int16_t *y) {
   }
   xptRead(0x90 & ~0x03);  // PD=00: leaves the chip idle with IRQ enabled
   digitalWrite(TOUCH_CS, HIGH);
-
   int rawX = median3(rx[0], rx[1], rx[2]);
   int rawY = median3(ry[0], ry[1], ry[2]);
-#ifdef TOUCH_DEBUG
-  Serial.printf("touch raw x=%d y=%d\n", rawX, rawY);
-#endif
   // with no pressure the bus floats to 0 or 4095: discard
   if (rawX <= 50 || rawX >= 4090 || rawY <= 50 || rawY >= 4090) return false;
+  outX = (uint16_t)rawX;
+  outY = (uint16_t)rawY;
+  return true;
+}
 
+// factory mapping (the author's unit); the TOUCH screen in settings replaces it with a calibration
+static void touchDefaultMap(uint16_t rawXu, uint16_t rawYu, float &fx, float &fy) {
+  int rawX = rawXu, rawY = rawYu;
   if (TOUCH_SWAP_XY) { int t = rawX; rawX = rawY; rawY = t; }
   long mx = map(rawX, RAW_X_MIN, RAW_X_MAX, 0, LCD_WIDTH - 1);
   long my = map(rawY, RAW_Y_MIN, RAW_Y_MAX, 0, LCD_HEIGHT - 1);
   if (TOUCH_INVERT_X) mx = LCD_WIDTH - 1 - mx;
   if (TOUCH_INVERT_Y) my = LCD_HEIGHT - 1 - my;
-  *x = (int16_t)constrain(mx, 0, LCD_WIDTH - 1);
-  *y = (int16_t)constrain(my, 0, LCD_HEIGHT - 1);
-  return true;
+  fx = (float)mx;
+  fy = (float)my;
 }
 
-#endif  // BOARD_CYD_RECT
+#include "touch_core.h"
+
+void touchHalBegin() {
+  pinMode(TOUCH_CS, OUTPUT);
+  digitalWrite(TOUCH_CS, HIGH);
+  pinMode(TOUCH_CLK, OUTPUT);
+  digitalWrite(TOUCH_CLK, LOW);
+  pinMode(TOUCH_MOSI, OUTPUT);
+  pinMode(TOUCH_MISO, INPUT);
+  pinMode(TOUCH_IRQ, INPUT);  // GPIO36 is input-only, no internal pull-up
+  touchCoreStart();           // polled by its own task, so short taps are not lost during a redraw
+}
+
+#endif  // BOARD_CYD_RECT && !BOARD_NICEMCU

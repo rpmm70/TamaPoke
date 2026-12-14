@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include "boards/board_select.h"
 
 // PCF85063 RTC: time persists as long as the board has power
 bool rtcBegin();
@@ -18,3 +19,6 @@ bool usbPresent();
 // the short press is captured by the firmware (screen on/off)
 void pwrSetup();
 bool pwrShortPressed();  // poll in the loop
+#if BOARD_CYD_RECT
+bool pwrLongPressed(uint32_t ms);  // BOOT held for ms; true once per hold (CYD / NiceMCU only)
+#endif

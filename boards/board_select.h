@@ -2,11 +2,23 @@
 
 // Selects the target board at compile time.
 //   -D BOARD_CYD_RECT   -> ESP32-2432S028R / ELEGOO 2.8" (320x240, rectangular)
+//   -D BOARD_NICEMCU    -> NiceMCU-32S-DEV 2.8" (ST7789 + CST816D), implies BOARD_CYD_RECT
 //   (no flag)           -> Waveshare ESP32-S3-Touch-AMOLED-1.75 (round, 466x466),
 //                          the original behavior: does not break existing builds.
 
 // Arduino IDE (cannot easily pass -D): uncomment to build for the CYD.
 // #define BOARD_CYD_RECT
+
+// NiceMCU-32S-DEV 2.8" (ST7789 240x320 + CST816D): a CYD variant, so it turns the CYD switch on too.
+#if defined(BOARD_NICEMCU)
+  #undef BOARD_NICEMCU
+  #define BOARD_NICEMCU 1
+  #ifndef BOARD_CYD_RECT
+    #define BOARD_CYD_RECT
+  #endif
+#else
+  #define BOARD_NICEMCU 0
+#endif
 
 #if defined(BOARD_CYD_RECT)
   // normalize: '-D BOARD_CYD_RECT' or an empty '#define' would make '#if BOARD_CYD_RECT' invalid

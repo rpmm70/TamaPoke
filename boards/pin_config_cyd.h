@@ -44,3 +44,24 @@
 
 // No PMU (AXP2101), no external RTC (PCF85063) and no battery: see
 // rtcbat_cyd.cpp for the NVS-backed fallback clock and the battery stubs.
+
+// ---------------------------------------------------------------------------
+// NiceMCU-32S-DEV 2.8" IPS: ST7789 240x320 on the same HSPI pins as a CYD, but
+// DC is GPIO12 and RESET is GPIO2 (shared with the touch chip), the backlight
+// is GPIO25 (active high) and the touch is a CST816D on I2C. SD, speaker and
+// LED/LDR pins are the same as on the CYD. Values from the TamaFi port, which
+// runs on this board.
+#if BOARD_NICEMCU
+  #undef TFT_MISO
+  #define TFT_MISO -1
+  #undef TFT_DC
+  #define TFT_DC 12
+  #undef TFT_RST
+  #define TFT_RST 2
+  #undef TFT_BL
+  #define TFT_BL 25
+  #define TOUCH_SDA 33
+  #define TOUCH_SCL 32
+  #define TOUCH_INT 36
+  #define TOUCH_I2C_ADDR 0x15
+#endif

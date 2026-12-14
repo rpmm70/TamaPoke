@@ -55,7 +55,18 @@ Arduino_Canvas *gfx = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 // CYD: ILI9341 320x240 over 4-wire SPI on the HSPI bus (14/12/13/15), which is
 // exactly what the library assumes by default for HSPI. rotation=1 -> landscape.
 Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCLK, TFT_MOSI, TFT_MISO, HSPI);
-Arduino_ILI9341 *panel = new Arduino_ILI9341(bus, TFT_RST, 1 /*rotation*/, false /*ips*/);
+#if BOARD_NICEMCU
+// NiceMCU: ST7789 240x320 panel, turned to landscape by rotation=1. ips=true switches the
+// colour inversion on, which this panel needs (the TamaFi port uses TFT_INVERSION_ON=1).
+Arduino_ST7789 *panel = new Arduino_ST7789(bus, TFT_RST, 1 /*rotation*/, true /*ips*/, 240, 320);
+#else
+// CYD_INVERT_COLORS=1 (env cyd-rect-inv): some ILI9341 panels of this board family come with the
+// opposite polarity and show inverted colours; ips=true turns the display inversion on.
+#ifndef CYD_INVERT_COLORS
+#define CYD_INVERT_COLORS 0
+#endif
+Arduino_ILI9341 *panel = new Arduino_ILI9341(bus, TFT_RST, 1 /*rotation*/, CYD_INVERT_COLORS /*ips*/);
+#endif
 // Full framebuffer (320x240x2 = 150 KB) in INTERNAL RAM: the CYD has no PSRAM
 // and 150 KB in one piece never fits (largest free block ~110 KB), so
 // BandCanvas splits it into 32-row bands (see band_canvas.h). If even the bands
@@ -87,6 +98,9 @@ inline void fillScreenBg(uint16_t color) {
 // active CJK font: always false for now, loading will come with
 // Japanese/Korean/Chinese support (see PR #13)
 bool gCjkFont = false;
+#if BOARD_CYD_RECT
+void openTouchCalib();  // prototype (touch test / calibration screen, defined with the settings screens)
+#endif
 Pet pet;
 
 // animated sprite from the SD for the current species (if the file exists)
@@ -156,7 +170,8 @@ enum SettingsScreen : uint8_t {
   SETTINGS_AUDIO_VIDEO,
   SETTINGS_TIME,
   SETTINGS_LANGUAGE,
-  SETTINGS_WIFI
+  SETTINGS_WIFI,
+  SETTINGS_TOUCH  // NiceMCU: touch test and calibration
 };
 SettingsScreen settingsScreen = SETTINGS_CLOSED;
 uint8_t wifiListPage = 0;                                // page of the WiFi scan results
@@ -473,7 +488,10 @@ void setup() {
   if (!gfx->begin(80000000)) Serial.println("gfx->begin() fallo");
   boardSetBrightness(180);
 #else
-  ledcAttach(TFT_BL, 5000, 8);
+  // Backlight on LEDC channel 8 (low-speed group, its own timer). With plain ledcAttach it landed on
+  // channel 0, which shares a timer with the speaker's channel 1: every sound (ledcWriteTone changes
+  // the timer frequency) made the backlight flicker on each tap.
+  ledcAttachChannel(TFT_BL, 5000, 8, 8);
   boardSetBrightness(0);  // no white flash until there is an image
   if (!panel->begin(40000000)) Serial.println("gfx->begin() fallo");  // 40 MHz: ILI9341's reliable maximum
   Serial.printf("CYD heap: libre=%u mayor_bloque=%u (framebuffer necesita %u)\n",
@@ -547,6 +565,17 @@ void ensureMon() {
     pmd.load(pet.speciesId, pet.shiny);          // main: PMD
     if (!pmd.loaded) mon.load(pet.speciesId, pet.shiny);  // fallback: B/W
   }
+#if BOARD_CYD_RECT
+  {  // asked for by a 5 s BOOT hold in loop(): start on the touch calibration screen
+    Preferences p;
+    p.begin("tpcal", false);
+    if (p.getUChar("force", 0)) {
+      p.remove("force");
+      openTouchCalib();
+    }
+    p.end();
+  }
+#endif
 }
 
 void loop() {
@@ -575,6 +604,22 @@ void loop() {
   wifiUpdate(now);  // scan results, connection result and timeout
   ensureMon();
   maybeOfferWildEncounter(now);  // random wild prompt (only on the idle main screen)
+
+#if BOARD_CYD_RECT
+  // BOOT held for 5 s: restart straight into the touch calibration screen. Works even when the
+  // touch is so far off that nothing on screen can be hit; the restart avoids having to unwind
+  // whatever game or menu is open.
+  if (pwrLongPressed(5000)) {
+    pet.flushSave();
+    Preferences p;
+    p.begin("tpcal", false);
+    p.putUChar("force", 1);
+    p.end();
+    sfxPlay(SFX_MEDAL);
+    delay(200);
+    ESP.restart();
+  }
+#endif
 
   // short PWR press (BOOT button on the CYD): screen on/off
   static uint32_t lastPwr = 0;
@@ -3453,6 +3498,9 @@ bool isTouchOnSettingsCloseButton(int16_t touchX, int16_t touchY) {
 // Time and Language (row 0's entry in the label table is the Screen Off button's label).
 #define SETTINGS_MENU_ROW_COUNT 4
 static const StrId SETTINGS_MENU_ROW_LABELS[SETTINGS_MENU_ROW_COUNT] = { S_MENU_SCREEN_OFF, S_MENU_AV, S_MENU_TIME, S_MENU_LANG };
+#if BOARD_CYD_RECT
+void openTouchCalib();  // prototype (touch test screen, defined below)
+#endif
 void openWifiSettings();  // prototype (defined with the WiFi settings screen)
 // icon slot of a row 0 button: 1.5 x the icon size (the WiFi fan is ~1.4 x as wide as tall)
 #define SETTINGS_MENU_ICON_SLOT_W (SETTINGS_MENU_ICON_SIZE * 3 / 2)
@@ -3540,6 +3588,13 @@ void renderSettingsMenu() {
   printT(versionText);
   #pragma endregion
 
+#if BOARD_CYD_RECT
+  // small TOUCH button at the bottom left (no room for a fifth row): touch test + calibration
+  gfx->drawRoundRect(SETTINGS_MENU_ROW_X, SETTINGS_MENU_VERSION_Y - 4, 64, 18, 6, UI_INK);
+  setSize(1);
+  setCur(SETTINGS_MENU_ROW_X + 14, SETTINGS_MENU_VERSION_Y);
+  printT("TOUCH");
+#endif
   drawSettingsCloseButton();
   gfx->flush();
 }
@@ -3563,6 +3618,12 @@ void handleSettingsMenuTap(int16_t touchX, int16_t touchY) {
     return;
   }
   #pragma endregion
+#if BOARD_CYD_RECT
+  if (isTouchInsideRect(touchX, touchY, SETTINGS_MENU_ROW_X, SETTINGS_MENU_VERSION_Y - 8, 80, 26)) {
+    openTouchCalib();
+    return;
+  }
+#endif
   for (int rowIndex = 1; rowIndex < SETTINGS_MENU_ROW_COUNT; rowIndex++) {
     if (!isTouchInsideRect(touchX, touchY, SETTINGS_MENU_ROW_X, settingsMenuRowTop(rowIndex), SETTINGS_MENU_ROW_W, SETTINGS_MENU_ROW_H)) continue;
     if (rowIndex == 1) settingsScreen = SETTINGS_AUDIO_VIDEO;
@@ -4029,6 +4090,145 @@ void handleWifiSettingsTap(int16_t touchX, int16_t touchY) {
 }
 #pragma endregion
 
+#if BOARD_CYD_RECT
+#pragma region Touch test and calibration (NiceMCU, settings menu > TOUCH)
+// Test: shows where the controller thinks the finger is (dot + trail + raw values). CALIBRATE: press
+// the 9 crosses (corners, edge middles, centre); the fit also fixes swapped/mirrored axes and is stored in NVS.
+// RESET goes back to the built-in mapping.
+enum { TC_TEST, TC_RUN };
+static uint8_t tcMode = TC_TEST;
+static uint8_t tcStep = 0;
+static uint16_t tcRaw[9][2];
+static uint32_t tcSeen = 0, tcLast = 0;
+static const char *tcMsg = "";
+static int16_t tcTrail[16][2];
+static uint8_t tcTrailN = 0, tcTrailHead = 0;
+static bool tcWasDown = false;
+#define TC_INSET 10  // close to the glass edge: the edge zones are where the chip is least linear
+#define TC_BTN_Y (LCD_HEIGHT - 42)
+#define TC_BTN_H 32
+
+static void tcTarget(uint8_t i, int16_t &x, int16_t &y) {
+  const int col = i % 3, row = i / 3;
+  x = col == 0 ? TC_INSET : col == 1 ? LCD_WIDTH / 2 : LCD_WIDTH - 1 - TC_INSET;
+  y = row == 0 ? TC_INSET : row == 1 ? LCD_HEIGHT / 2 : LCD_HEIGHT - 1 - TC_INSET;
+}
+
+void openTouchCalib() {
+  settingsScreen = SETTINGS_TOUCH;
+  tcMode = TC_TEST;
+  tcMsg = "";
+  tcTrailN = tcTrailHead = 0;
+  tcWasDown = false;
+  tcSeen = touchHalPressSeq(nullptr, nullptr);  // ignore the press that opened this screen
+}
+
+static void tcButton(int x, int w, const char *label) {
+  gfx->fillRoundRect(x, TC_BTN_Y, w, TC_BTN_H, 8, UI_WHITE);
+  gfx->drawRoundRect(x, TC_BTN_Y, w, TC_BTN_H, 8, UI_INK);
+  gfx->setTextColor(UI_INK);
+  drawTextCenteredInBox(label, 2, x, TC_BTN_Y, w, TC_BTN_H);
+}
+
+void renderTouchCalib() {
+  uint16_t rx, ry;
+  int16_t x, y;
+  bool down = touchHalPeek(&rx, &ry, &x, &y);
+  if (tcMode == TC_RUN) {
+    uint16_t ax, ay;
+    uint32_t sq = touchHalPressSeq(&ax, &ay);
+    if (sq != tcSeen) {
+      tcSeen = sq;
+      tcLast = millis();
+      tcRaw[tcStep][0] = ax;
+      tcRaw[tcStep][1] = ay;
+      if (++tcStep >= 9) {
+        int16_t sc[9][2];
+        for (uint8_t i = 0; i < 9; i++) tcTarget(i, sc[i][0], sc[i][1]);
+        tcMsg = touchCalFit(tcRaw, sc) ? "CALIBRATION SAVED" : "FAILED - TRY AGAIN";
+        tcMode = TC_TEST;
+        tcTrailN = tcTrailHead = 0;
+      }
+    } else if (millis() - tcLast > 20000) {
+      tcMode = TC_TEST;
+      tcMsg = "CANCELLED";
+    }
+  }
+  if (tcMode == TC_RUN) {
+    gfx->fillScreen(RGB565_BLACK);
+    fillScreenBg(UI_BG_DAY);
+    gfx->setTextColor(UI_INK);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "TOUCH THE CROSS %u/9", (unsigned)(tcStep + 1));
+    setSize(2);
+    setCur(centerX(buf, 2), LCD_HEIGHT / 2 - 8);
+    printT(buf);
+    int16_t tx, ty;
+    tcTarget(tcStep, tx, ty);
+    gfx->drawFastHLine(tx - 14, ty, 29, UI_INK);
+    gfx->drawFastVLine(tx, ty - 14, 29, UI_INK);
+    gfx->fillCircle(tx, ty, 4, UI_BAR_BAD);
+    gfx->flush();
+    return;
+  }
+  if (down && (!tcWasDown || tcTrail[(tcTrailHead + 15) % 16][0] != x || tcTrail[(tcTrailHead + 15) % 16][1] != y)) {
+    tcTrail[tcTrailHead][0] = x;
+    tcTrail[tcTrailHead][1] = y;
+    tcTrailHead = (tcTrailHead + 1) % 16;
+    if (tcTrailN < 16) tcTrailN++;
+  }
+  tcWasDown = down;
+  beginSettingsScreen("TOUCH");
+  char buf[48];
+  gfx->setTextColor(UI_LABEL);
+  setSize(1);
+  snprintf(buf, sizeof(buf), "raw %u,%u  pt %d,%d  %s", (unsigned)rx, (unsigned)ry, (int)x, (int)y,
+           touchCalActive() ? "CAL" : "default");
+  setCur(8, 40);
+  printT(buf);
+  if (tcMsg[0]) {
+    setCur(8, 52);
+    printT(tcMsg);
+  }
+  for (uint8_t i = 0; i < tcTrailN; i++) {  // oldest to newest, newer = bigger
+    uint8_t idx = (tcTrailHead + 16 - tcTrailN + i) % 16;
+    gfx->fillCircle(tcTrail[idx][0], tcTrail[idx][1], 2 + i / 5, UI_BAR_WARN);
+  }
+  if (tcTrailN) {  // last point: crosshair
+    uint8_t idx = (tcTrailHead + 15) % 16;
+    int16_t lx = tcTrail[idx][0], ly = tcTrail[idx][1];
+    gfx->drawFastHLine(lx - 10, ly, 21, UI_BAR_BAD);
+    gfx->drawFastVLine(lx, ly - 10, 21, UI_BAR_BAD);
+    gfx->drawCircle(lx, ly, 6, UI_BAR_BAD);
+  }
+  tcButton(30, 150, "CALIBRATE");
+  tcButton(190, 100, "RESET");
+  drawSettingsCloseButton();
+  gfx->flush();
+}
+
+void handleTouchCalibTap(int16_t touchX, int16_t touchY) {
+  if (tcMode == TC_RUN) return;  // the presses are read straight from the touch task
+  if (isTouchOnSettingsCloseButton(touchX, touchY)) {
+    settingsScreen = SETTINGS_MENU;
+    return;
+  }
+  if (isTouchInsideRect(touchX, touchY, 30, TC_BTN_Y, 150, TC_BTN_H)) {
+    tcMode = TC_RUN;
+    tcStep = 0;
+    tcLast = millis();
+    tcSeen = touchHalPressSeq(nullptr, nullptr);
+    tcMsg = "";
+    return;
+  }
+  if (isTouchInsideRect(touchX, touchY, 190, TC_BTN_Y, 100, TC_BTN_H)) {
+    touchCalClear();
+    tcMsg = "RESET TO DEFAULT";
+  }
+}
+#pragma endregion
+#endif
+
 #pragma region Settings dispatch (render and tap for whichever settings screen is open)
 void renderSettingsScreen() {
   switch (settingsScreen) {
@@ -4036,6 +4236,9 @@ void renderSettingsScreen() {
     case SETTINGS_TIME: renderClock(); break;
     case SETTINGS_LANGUAGE: renderLanguageSettings(); break;
     case SETTINGS_WIFI: renderWifiSettings(); break;
+#if BOARD_CYD_RECT
+    case SETTINGS_TOUCH: renderTouchCalib(); break;
+#endif
     default: renderSettingsMenu(); break;
   }
 }
@@ -4046,6 +4249,9 @@ void handleSettingsTap(int16_t touchX, int16_t touchY) {
     case SETTINGS_TIME: clockTap(touchX, touchY); break;
     case SETTINGS_LANGUAGE: handleLanguageSettingsTap(touchX, touchY); break;
     case SETTINGS_WIFI: handleWifiSettingsTap(touchX, touchY); break;
+#if BOARD_CYD_RECT
+    case SETTINGS_TOUCH: handleTouchCalibTap(touchX, touchY); break;
+#endif
     default: handleSettingsMenuTap(touchX, touchY); break;
   }
 }
@@ -4234,9 +4440,46 @@ void drawCardProfileStatusMessage() {
 
 // Label of a stat row, left-justified in the stats column and shrunk to its
 // width on both boards. Returns the top of the value line under it.
+// One label size and one value size for the whole page (chosen in renderCardProfile from the widest
+// texts), so every row looks the same: before, each row shrank on its own and the sizes and heights
+// differed from row to row.
+static int sProfileLabelSize = 0, sProfileValueSize = 0;
+
+// One-line row: small label on the left, bigger value on the right, both sitting on the same
+// baseline (the label's glyph bottoms line up with the value's). Optional bar between them.
+#define CARD_PROFILE_ONE_LINE_GAP 6
+void drawCardProfileOneLineRow(int rowTop, const char *label, const char *value, int barValue, uint16_t barMax, uint16_t barColor) {
+  const int ls = sProfileLabelSize, vs = sProfileValueSize;
+  const int valueTop = rowTop + 4;
+  setSize(vs);
+  const int valueW = textW(value, vs);
+  const int valueH = cardTextLineHeight();
+  setSize(ls);
+  const int labelW = textW(label, ls);
+  const int labelH = cardTextLineHeight();
+  gfx->setTextColor(UI_LABEL);
+  setCur(CARD_PROFILE_STATS_LEFT, valueTop + (valueH - vs) - (labelH - ls));  // glyph bottoms aligned (the last pixel row of each font is blank)
+  printT(label);
+  gfx->setTextColor(UI_INK);
+  setSize(vs);
+  setCur(CARD_PROFILE_STATS_RIGHT - valueW, valueTop);
+  printT(value);
+  if (barMax) {
+    int barLeft = CARD_PROFILE_STATS_LEFT + labelW + CARD_PROFILE_ONE_LINE_GAP;
+    int barRight = CARD_PROFILE_STATS_RIGHT - valueW - CARD_PROFILE_ONE_LINE_GAP;
+    int barWidth = barRight - barLeft;
+    int barTop = valueTop + (valueH - CARD_PROFILE_BAR_H) / 2;
+    int fillWidth = barValue * barWidth / barMax;
+    if (fillWidth > barWidth) fillWidth = barWidth;
+    gfx->fillRoundRect(barLeft, barTop, barWidth, CARD_PROFILE_BAR_H, 3, UI_TRACK);
+    if (fillWidth > 2) gfx->fillRoundRect(barLeft, barTop, fillWidth, CARD_PROFILE_BAR_H, 3, barColor);
+  }
+}
+
 int drawCardProfileRowLabel(int rowTop, const char *label) {
   gfx->setTextColor(UI_LABEL);
-  shrinkTextSizeToWidth(label, CARD_PROFILE_LABEL_SIZE, CARD_PROFILE_STATS_W);
+  if (sProfileLabelSize) setSize(sProfileLabelSize);
+  else shrinkTextSizeToWidth(label, CARD_PROFILE_LABEL_SIZE, CARD_PROFILE_STATS_W);
   setCur(CARD_PROFILE_STATS_LEFT, rowTop);
   printT(label);
   return rowTop + cardTextLineHeight() + CARD_PROFILE_VALUE_GAP;
@@ -4246,7 +4489,8 @@ int drawCardProfileRowLabel(int rowTop, const char *label) {
 void drawCardProfileTextRow(int rowTop, const char *label, const char *value) {
   int valueTop = drawCardProfileRowLabel(rowTop, label);
   gfx->setTextColor(UI_INK);
-  int valueSize = shrinkTextSizeToWidth(value, CARD_PROFILE_VALUE_SIZE, CARD_PROFILE_STATS_W);
+  int valueSize = sProfileValueSize ? sProfileValueSize : shrinkTextSizeToWidth(value, CARD_PROFILE_VALUE_SIZE, CARD_PROFILE_STATS_W);
+  setSize(valueSize);
   setCur(CARD_PROFILE_STATS_RIGHT - textW(value, valueSize), valueTop);
   printT(value);
 }
@@ -4259,7 +4503,8 @@ void drawCardProfileBarRow(int rowTop, const char *label, uint16_t value, uint16
   char valueText[8], maxValueText[8];
   snprintf(valueText, sizeof(valueText), "%u", value);
   snprintf(maxValueText, sizeof(maxValueText), "%u", maxValue);
-  int valueSize = shrinkTextSizeToWidth(maxValueText, CARD_PROFILE_VALUE_SIZE, CARD_PROFILE_STATS_W);
+  int valueSize = sProfileValueSize ? sProfileValueSize : shrinkTextSizeToWidth(maxValueText, CARD_PROFILE_VALUE_SIZE, CARD_PROFILE_STATS_W);
+  setSize(valueSize);
   int numberSlotWidth = textW(maxValueText, valueSize);
   int lineHeight = cardTextLineHeight();
   gfx->setTextColor(UI_INK);
@@ -4325,30 +4570,63 @@ void renderCardProfile() {
   //#endregion
 
   //#region Stat rows (right column): level, streak (best), bond, favorite food, age
-  int rowTop = CARD_PROFILE_ROW_Y0;
   char levelText[8];
   snprintf(levelText, sizeof(levelText), "%u", pet.level());
-  drawCardProfileTextRow(rowTop, T(S_CARD_LEVEL), levelText);
-  rowTop += CARD_PROFILE_ROW_STEP;
-
   char streakText[16];  // "65535 (65535)" at most
   snprintf(streakText, sizeof(streakText), "%u (%u)", pet.streak, pet.bestStreak);
-  drawCardProfileTextRow(rowTop, T(S_CARD_STREAK_BEST), streakText);
-  rowTop += CARD_PROFILE_ROW_STEP;
-
-  drawCardProfileBarRow(rowTop, T(S_CARD_BOND), pet.bond, 100, C565(0xd4, 0x52, 0x7e));
-  rowTop += CARD_PROFILE_ROW_STEP;
-
   const char *berry = !pet.berryKnown ? T(S_BERRY_UNK)
                       : pet.lovesBerry(0) ? T(S_BERRY_RED)
                       : pet.lovesBerry(1) ? T(S_BERRY_BLUE)
                                           : T(S_BERRY_GREEN);
-  drawCardProfileTextRow(rowTop, T(S_CARD_FAV_FOOD), berry);
-  rowTop += CARD_PROFILE_ROW_STEP;
-
   char ageText[24];
   snprintf(ageText, sizeof(ageText), T(S_CARD_AGE_FMT), (unsigned long)(pet.ageMinutes / 1440));
-  drawCardProfileTextRow(rowTop, T(S_CARD_AGE), ageText);
+  //#region One label size and one value size for every row (the smallest that makes all of them fit)
+  const char *labels[5] = { T(S_CARD_LEVEL), T(S_CARD_STREAK_BEST), T(S_CARD_BOND), T(S_CARD_FAV_FOOD), T(S_CARD_AGE) };
+  const char *values[5] = { levelText, streakText, "100", berry, ageText };
+  sProfileLabelSize = CARD_PROFILE_LABEL_SIZE;
+  sProfileValueSize = CARD_PROFILE_VALUE_SIZE;
+  for (int i = 0; i < 5; i++) {
+    int ls = shrinkTextSizeToWidth(labels[i], CARD_PROFILE_LABEL_SIZE, CARD_PROFILE_STATS_W);
+    if (ls < sProfileLabelSize) sProfileLabelSize = ls;
+    int vs = shrinkTextSizeToWidth(values[i], CARD_PROFILE_VALUE_SIZE, CARD_PROFILE_STATS_W);
+    if (vs < sProfileValueSize) sProfileValueSize = vs;
+  }
+  //#endregion
+  //#region Does everything fit on one line each? (label + gap + value, and a usable bar on the bond row)
+  bool oneLine = !gCjkFont;
+  char bondText[8];
+  snprintf(bondText, sizeof(bondText), "%u", pet.bond);
+  values[2] = bondText;
+  for (int i = 0; i < 5 && oneLine; i++) {
+    setSize(sProfileLabelSize);
+    int lw = textW(labels[i], sProfileLabelSize);
+    setSize(sProfileValueSize);
+    int vw = textW(values[i], sProfileValueSize);
+    int need = lw + CARD_PROFILE_ONE_LINE_GAP + vw + (i == 2 ? CARD_PROFILE_ONE_LINE_GAP + 30 : 0);  // bond keeps a >= 30 px bar
+    if (need > CARD_PROFILE_STATS_W) oneLine = false;
+  }
+  //#endregion
+  int rowTop = CARD_PROFILE_ROW_Y0;
+  if (oneLine) {
+    const int step = CARD_PROFILE_ROW_STEP;
+    drawCardProfileOneLineRow(rowTop, labels[0], values[0], 0, 0, 0);
+    drawCardProfileOneLineRow(rowTop + step, labels[1], values[1], 0, 0, 0);
+    drawCardProfileOneLineRow(rowTop + 2 * step, labels[2], values[2], pet.bond, 100, C565(0xd4, 0x52, 0x7e));
+    drawCardProfileOneLineRow(rowTop + 3 * step, labels[3], values[3], 0, 0, 0);
+    drawCardProfileOneLineRow(rowTop + 4 * step, labels[4], values[4], 0, 0, 0);
+    sProfileLabelSize = sProfileValueSize = 0;
+    return;
+  }
+  drawCardProfileTextRow(rowTop, labels[0], levelText);
+  rowTop += CARD_PROFILE_ROW_STEP;
+  drawCardProfileTextRow(rowTop, labels[1], streakText);
+  rowTop += CARD_PROFILE_ROW_STEP;
+  drawCardProfileBarRow(rowTop, labels[2], pet.bond, 100, C565(0xd4, 0x52, 0x7e));
+  rowTop += CARD_PROFILE_ROW_STEP;
+  drawCardProfileTextRow(rowTop, labels[3], berry);
+  rowTop += CARD_PROFILE_ROW_STEP;
+  drawCardProfileTextRow(rowTop, labels[4], ageText);
+  sProfileLabelSize = sProfileValueSize = 0;  // other callers shrink on their own again
   //#endregion
 }
 
@@ -4397,6 +4675,10 @@ void renderCardMedals() {
   drawScreenTitle(T(S_MEDALS));
   //#endregion
 
+  // Labels use text size TS(2) everywhere: a label that does not fit on one line is split at a space
+  // into two lines (the medal boxes are tall enough). Only if even that does not fit (or with the CJK
+  // font) the size steps down, so the sizes stay equal for all medals in practice.
+  const int medalTextMaxW = MED_W - MED_TXT_X - 6;
   for (int i = 0; i < MED_COUNT; i++) {
     int x = MED_X0 + (i % 2) * MED_COLSTEP, y = MED_Y0 + (i / 2) * MED_STEP;
     bool g = pet.hasMedal(1 << i);
@@ -4409,10 +4691,49 @@ void renderCardMedals() {
       printT("v");
     }
     gfx->setTextColor(g ? UI_BG_DAY : 0x8410);
-    int fs = fitSize(medalDesc(i), TS(2), MED_W - MED_TXT_X - 6);
-    setSize(fs);
-    setCur(x + MED_TXT_X, y + (MED_H - 8 * fs) / 2);
-    printT(medalDesc(i));
+    const char *desc = medalDesc(i);
+    const int pref = TS(2);
+    setSize(pref);
+    char line1[24], line2[24];
+    line1[0] = line2[0] = 0;
+    bool twoLines = false;
+#if !BOARD_IS_ROUND
+    if (!gCjkFont && (int)textW(desc, pref) > medalTextMaxW && strlen(desc) < sizeof(line1) * 2 - 2) {
+      // best split: the space that leaves the narrower widest line
+      int bestSplit = -1, bestW = 9999;
+      for (int k = 1; desc[k]; k++) {
+        if (desc[k] != ' ' || k >= (int)sizeof(line1)) continue;
+        char a1[24], a2[24];
+        memcpy(a1, desc, k);
+        a1[k] = 0;
+        strncpy(a2, desc + k + 1, sizeof(a2) - 1);
+        a2[sizeof(a2) - 1] = 0;
+        int w1 = textW(a1, pref), w2 = textW(a2, pref);
+        int wm = w1 > w2 ? w1 : w2;
+        if (wm < bestW) { bestW = wm; bestSplit = k; }
+      }
+      if (bestSplit > 0 && bestW <= medalTextMaxW && 2 * 8 * pref + 2 <= MED_H) {
+        memcpy(line1, desc, bestSplit);
+        line1[bestSplit] = 0;
+        strncpy(line2, desc + bestSplit + 1, sizeof(line2) - 1);
+        line2[sizeof(line2) - 1] = 0;
+        twoLines = true;
+      }
+    }
+#endif
+    if (twoLines) {
+      int lineH = 8 * pref;
+      int top = y + (MED_H - (2 * lineH + 2)) / 2;
+      setCur(x + MED_TXT_X, top);
+      printT(line1);
+      setCur(x + MED_TXT_X, top + lineH + 2);
+      printT(line2);
+    } else {
+      int fs = fitSize(desc, pref, medalTextMaxW);
+      setSize(fs);
+      setCur(x + MED_TXT_X, y + (MED_H - 8 * fs) / 2);
+      printT(desc);
+    }
   }
 }
 

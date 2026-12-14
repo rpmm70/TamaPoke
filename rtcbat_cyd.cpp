@@ -88,6 +88,24 @@ bool pwrShortPressed() {
   bootButtonPressLatched = false;
   return true;
 }
+
+// true once when BOOT has been held continuously for `ms` (poll in the loop)
+bool pwrLongPressed(uint32_t ms) {
+  static uint32_t downSince = 0;
+  static bool fired = false;
+  if (digitalRead(BOOT_BUTTON_PIN) != LOW) {
+    downSince = 0;
+    fired = false;
+    return false;
+  }
+  uint32_t now = millis();
+  if (!downSince) downSince = now ? now : 1;
+  if (!fired && now - downSince >= ms) {
+    fired = true;
+    return true;
+  }
+  return false;
+}
 #pragma endregion
 
 #endif  // BOARD_CYD_RECT
